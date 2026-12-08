@@ -63,11 +63,25 @@ def _view(repo: Any) -> Dict[str, dict]:
     return saved if isinstance(saved, dict) else {}
 
 
-# Roll entry fields that stay on this computer: its identity, paths, forks and the mark of this
-# computer's Discovery Filters. Every other field travels in the folder's roll file, so a field
-# added later travels with no change here.
+TRICHROME_EMPTY = "trichrome_empty"
+
+# Roll entry fields that stay on this computer: its identity, paths, forks, the mark of this
+# computer's Discovery Filters and the files Trichrome Mode found nothing to assemble in. Every
+# other field travels in the folder's roll file, so a field added later travels with no change here.
 LOCAL_FIELDS = frozenset(
-    {"kind", "name", "folder_path", "extra_paths", "member_paths", "forked_hashes", "created_at", "updated_at", "excluded_paths", FILTERED}
+    {
+        "kind",
+        "name",
+        "folder_path",
+        "extra_paths",
+        "member_paths",
+        "forked_hashes",
+        "created_at",
+        "updated_at",
+        "excluded_paths",
+        FILTERED,
+        TRICHROME_EMPTY,
+    }
 )
 
 
@@ -1371,6 +1385,26 @@ def set_roll_half_frame_profile(repo: Any, roll_id: str, profile: dict, *, stamp
     entry["half_frame_profile"] = dict(profile)
     _write(repo, store, stamp=stamp)
     return True
+
+
+def trichrome_empty_digest(repo: Any, roll_id: Optional[str]) -> str:
+    """The digest of the files in which Trichrome Mode last found no set to assemble, or ""."""
+    entry = roll_for_id(repo, roll_id) if roll_id else None
+    digest = entry.get(TRICHROME_EMPTY) if entry else None
+    return digest if isinstance(digest, str) else ""
+
+
+def set_trichrome_empty_digest(repo: Any, roll_id: str, digest: str) -> None:
+    """Remember *digest* so the next discovery of the same files skips the grouping passes; "" forgets it."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None or (entry.get(TRICHROME_EMPTY) or "") == digest:
+        return
+    if digest:
+        entry[TRICHROME_EMPTY] = digest
+    else:
+        del entry[TRICHROME_EMPTY]
+    _write(repo, store, stamp=False)
 
 
 def roll_scenes(repo: Any, roll_id: Optional[str]) -> List[tuple]:

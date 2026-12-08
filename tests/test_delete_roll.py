@@ -112,7 +112,7 @@ def test_opening_a_hidden_rolls_folder_shows_the_roll(tmp_path):
 
     assert not rolls.is_hidden(repo, roll_id)
     ctrl.library_cleared.emit.assert_called_once()
-    ctrl.request_asset_discovery.assert_called_once_with([str(folder)], auto_open=True, replace_existing=True)
+    ctrl.request_asset_discovery.assert_called_once_with([str(folder)], auto_open=True, replace_existing=True, announce_rgb=True)
 
 
 def test_save_to_folder_roll_names_the_filter_that_hides_the_roll(tmp_path):

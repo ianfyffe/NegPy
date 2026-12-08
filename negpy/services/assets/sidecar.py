@@ -5,6 +5,7 @@ drops that key and keeps the edit. A folder roll's state travels in ``<folder>/.
 import json
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Collection, Dict, List, NamedTuple, Optional
 
@@ -20,6 +21,8 @@ logger = get_logger(__name__)
 
 SIDECAR_EXT = ".negpy"
 SYNC_KEY = "sync"
+# The date of a row that holds only what a render measured. It ranks below every edit, dated or not.
+NO_USER_EDIT_AT = -1.0
 _NOT_CONFIG = (SYNC_KEY, "bounds_version")
 _MARKS = ("keeper", "excluded")
 
@@ -50,6 +53,11 @@ def sidecar_payload(config: Optional[WorkspaceConfig], sync: Optional[SidecarSyn
     if sync is not None:
         payload[SYNC_KEY] = sync.to_dict()
     return payload
+
+
+def has_user_edit(saved_at: Optional[float]) -> bool:
+    """Whether a row dated *saved_at* (None with no row) holds an edit the user made or loaded."""
+    return isinstance(saved_at, (int, float)) and saved_at >= 0.0
 
 
 def write_payload(path: str, payload: Dict[str, Any]) -> bool:
@@ -169,7 +177,8 @@ def sidecar_edit(repo, source_path: str, config: Optional[WorkspaceConfig]) -> O
 def sync_from_repo(repo, file_hash: str) -> SidecarSync:
     """The ``sync`` for this hash's saved edit and mark."""
     record = repo.load_mark_record(file_hash)
-    return SidecarSync(repo.load_file_updated_at(file_hash), *(record or (None, None)))
+    saved_at = repo.load_file_updated_at(file_hash)
+    return SidecarSync(saved_at if has_user_edit(saved_at) else None, *(record or (None, None)))
 
 
 def promote_payload(repo, file_hash: str, source_path: str, data: Dict[str, Any]) -> Optional[WorkspaceConfig]:
@@ -274,10 +283,17 @@ class SidecarPlan:
     fill: List[tuple[Dict[str, Any], WorkspaceConfig, float]] = field(default_factory=list)
     merge: List[tuple[Dict[str, Any], SidecarSync]] = field(default_factory=list)
     offer: List[SidecarOffer] = field(default_factory=list)
+    # Frames whose edit here is newer than their file, or has no file: Keep Current writes them.
+    behind: List[Dict[str, Any]] = field(default_factory=list)
 
     def without_edits_for(self, keep: Callable[[Dict[str, Any]], bool]) -> "SidecarPlan":
         """This plan with the fills and offers of the assets *keep* rejects; their marks still merge."""
-        return SidecarPlan([f for f in self.fill if keep(f[0])], list(self.merge), [o for o in self.offer if keep(o.asset)])
+        return SidecarPlan(
+            [f for f in self.fill if keep(f[0])],
+            list(self.merge),
+            [o for o in self.offer if keep(o.asset)],
+            [a for a in self.behind if keep(a)],
+        )
 
 
 def _mark_is_newer(repo, file_hash: str, sync: SidecarSync) -> bool:
@@ -288,9 +304,10 @@ def _mark_is_newer(repo, file_hash: str, sync: SidecarSync) -> bool:
 
 
 def plan_frame_sidecars(repo, assets: List[dict]) -> SidecarPlan:
-    """Read each frame's sidecar and compare it with the DB. A frame with no edit here fills from its file;
-    an edit here older than the file's and different from it is offered the file's; a newer mark of a
-    different value merges into the shared hash. A roll fork takes only the mark, and a composite has no sidecar."""
+    """Read each frame's sidecar and compare it with the DB. A frame with no edit of the user's here fills
+    from its file; an edit here older than the file's and different from it is offered the file's; a newer
+    mark of a different value merges into the shared hash. A roll fork takes only the mark, and a composite
+    has no sidecar."""
     plan = SidecarPlan()
     for asset in assets:
         file_hash, path = asset.get("hash") or "", asset.get("path") or ""
@@ -298,6 +315,8 @@ def plan_frame_sidecars(repo, assets: List[dict]) -> SidecarPlan:
             continue
         data = read_payload(sidecar_path_for(path, int(asset.get("half") or 0)))
         if data is None:
+            if "#roll:" not in file_hash and has_user_edit(repo.load_file_updated_at(file_hash)):
+                plan.behind.append(asset)
             continue
         try:
             config = sidecar_edit(repo, path, config_from_payload(data)) if "#roll:" not in file_hash else None
@@ -308,10 +327,16 @@ def plan_frame_sidecars(repo, assets: List[dict]) -> SidecarPlan:
         if config is not None:
             local_at = repo.load_file_updated_at(file_hash)
             saved_at = sync.saved_at or 0.0
-            if local_at is None:
+            if local_at is None or (not has_user_edit(local_at) and saved_at > 0.0):
                 plan.fill.append((asset, config, saved_at))
+            elif not has_user_edit(local_at):
+                pass
             elif saved_at > local_at and not same_edit(config, repo.load_file_settings(file_hash)):
                 plan.offer.append(SidecarOffer(asset, config, saved_at))
+            elif saved_at < local_at:
+                plan.behind.append(asset)
+        elif "#roll:" not in file_hash and has_user_edit(repo.load_file_updated_at(file_hash)):
+            plan.behind.append(asset)
         if _mark_is_newer(repo, unforked_hash(file_hash), sync):
             plan.merge.append((asset, sync))
     return plan
@@ -319,15 +344,16 @@ def plan_frame_sidecars(repo, assets: List[dict]) -> SidecarPlan:
 
 def apply_sidecar_plan(repo, plan: SidecarPlan) -> tuple[list[str], list[str]]:
     """Write the plan's fills and marks. Returns (hashes whose edit was filled, hashes whose mark changed).
-    A frame that took an edit since the plan is not filled, and a whole frame whose path still has
-    a saved edit takes that edit instead (``load_or_promote``)."""
+    A frame that took an edit of the user's since the plan is not filled, and a whole frame with no row
+    whose path still has a saved edit takes that edit instead (``load_or_promote``)."""
     filled: list[str] = []
     merged: list[str] = []
     for asset, config, saved_at in plan.fill:
         file_hash, path = asset["hash"], asset["path"]
-        if repo.load_file_updated_at(file_hash) is not None:
+        local_at = repo.load_file_updated_at(file_hash)
+        if has_user_edit(local_at):
             continue
-        if not asset.get("half") and (found := repo.load_file_settings_by_path(path)) is not None:
+        if local_at is None and not asset.get("half") and (found := repo.load_file_settings_by_path(path)) is not None:
             repo.rehome_file_settings(found[0], file_hash, path)
             continue
         repo.save_file_settings(file_hash, config, file_path=path, updated_at=saved_at)
@@ -519,6 +545,8 @@ def mirror_payload(
     disk_sync = sync_from_payload(disk) or SidecarSync()
     disk_at = disk_sync.saved_at or 0.0
     local_at = repo.load_file_updated_at(file_hash)
+    if not has_user_edit(local_at):
+        local_at = None
     config = repo.load_file_settings(file_hash) if local_at is not None else None
 
     if disk_edit and (config is None or disk_at > (local_at or 0.0)):
@@ -555,12 +583,15 @@ class SidecarMirror:
     """Keep Current: each queued frame's sidecar and each queued folder roll's file follow their
     rows at the next flush, which reads the rows back rather than an in-flight config."""
 
+    RETRY_S = 30.0
+
     def __init__(self, repo) -> None:
         self._repo = repo
         self._queued: Dict[str, str] = {}
         self._queued_rolls: set[str] = set()
         self._checked_rolls: Dict[str, float] = {}
-        self._unwritable_dirs: set[str] = set()
+        self._refused_dirs: Dict[str, float] = {}
+        self.failed_folders: set[str] = set()
 
     def queue(self, file_hash: str, source_path: str = "") -> None:
         if file_hash and sidecar_half(file_hash) is not None:
@@ -573,18 +604,37 @@ class SidecarMirror:
     def pending(self) -> int:
         return len(self._queued) + len(self._queued_rolls)
 
+    def _refused(self, folder: str) -> bool:
+        return time.monotonic() - self._refused_dirs.get(folder, -self.RETRY_S) < self.RETRY_S
+
+    def _refuse(self, folder: str) -> None:
+        self._refused_dirs[folder] = time.monotonic()
+        self.failed_folders.add(folder)
+
     def flush(self, folders: Collection[str] = ()) -> tuple[int, int]:
         """Write every queued frame and roll whose file is not current, and the roll of each of *folders*
-        dated since the last flush. Returns (written, failed). A frame whose source is gone is skipped,
-        and a folder that refuses a write is skipped for the session."""
+        dated since the last flush. Returns (written, failed). A frame whose write fails, or whose folder
+        is out of reach, stays queued; a folder that refused a write is left alone for ``RETRY_S``.
+        ``failed_folders`` holds the folders this flush could not write to."""
         queued, self._queued = self._queued, {}
         queued_rolls, self._queued_rolls = self._queued_rolls, set()
+        self.failed_folders = set()
         written = failed = 0
         for file_hash, source_path in queued.items():
             half = sidecar_half(file_hash) or 0
             source_path = source_path or self._repo.path_for_file_hash(file_hash) or ""
             folder = os.path.dirname(source_path)
-            if not source_path or folder in self._unwritable_dirs or not os.path.exists(source_path):
+            if not source_path:
+                continue
+            if self._refused(folder):
+                self._queued.setdefault(file_hash, source_path)
+                continue
+            if not os.path.exists(source_path):
+                if not os.path.isdir(folder):
+                    failed += 1
+                    self._refuse(folder)
+                    self._queued.setdefault(file_hash, source_path)
+                    logger.warning("Sidecar folder is out of reach, trying again later: %s", folder)
                 continue
             path = sidecar_path_for(source_path, half)
             try:
@@ -593,8 +643,9 @@ class SidecarMirror:
                     written += 1
             except OSError as exc:
                 failed += 1
-                self._unwritable_dirs.add(folder)
-                logger.warning("Sidecar write failed in %s, skipping that folder: %s", folder, exc)
+                self._refuse(folder)
+                self._queued.setdefault(file_hash, source_path)
+                logger.warning("Sidecar write failed in %s, trying again later: %s", folder, exc)
             except Exception:
                 failed += 1
                 logger.exception("Sidecar write failed for %s", source_path)
@@ -604,12 +655,16 @@ class SidecarMirror:
                 continue
             found = plan_roll_file_write(self._repo, roll_id)
             folder = os.path.dirname(found[0]) if found is not None else ""
+            if found is not None and self._refused(folder):
+                self._queued_rolls.add(roll_id)
+                continue
             try:
-                if found is not None and folder not in self._unwritable_dirs and write_payload(*found):
+                if found is not None and write_payload(*found):
                     written += 1
                 self._checked_rolls[roll_id] = stamp
             except OSError as exc:
                 failed += 1
-                self._unwritable_dirs.add(folder)
-                logger.warning("Roll file write failed in %s, skipping that folder: %s", folder, exc)
+                self._refuse(folder)
+                self._queued_rolls.add(roll_id)
+                logger.warning("Roll file write failed in %s, trying again later: %s", folder, exc)
         return written, failed

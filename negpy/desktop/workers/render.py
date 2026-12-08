@@ -297,6 +297,20 @@ class AssetDiscoveryTask:
     half_frame_profiles: dict | None = None
     half_frame_overrides: dict | None = None  # {base_hash: {crop_rect, split_x, gutter_thickness, split_axis}} per-file overrides
     skip_paths: frozenset = frozenset()  # Files a folder walk leaves out, normcased: those removed from the roll.
+    rgb_empty_digest: str = ""  # rgb_files_digest of the files RGB Scan grouping last found no set in.
+
+
+def rgb_files_digest(assets: list) -> str:
+    """Identifies a set of files by content, whatever their order or paths."""
+    import hashlib
+
+    return hashlib.sha1("\n".join(sorted(a["hash"] for a in assets)).encode()).hexdigest()
+
+
+def _is_ir_exposure(path: str) -> bool:
+    import os
+
+    return os.path.splitext(os.path.basename(path))[0].lower().endswith("_ir")
 
 
 @dataclass(frozen=True)
@@ -970,7 +984,7 @@ class AssetDiscoveryWorker(QObject):
         if task.restore_triplets:
             valid_assets = self._attach_restored_triplets(valid_assets, task.restore_triplets)
         if task.rgb_scan and valid_assets:
-            valid_assets = self._group_rgb_triplets(valid_assets)
+            valid_assets = self._group_rgb_triplets(valid_assets, task.rgb_empty_digest)
 
         if task.restore_stitches and valid_assets:
             valid_assets = self._attach_restored_stitches(valid_assets, task.restore_stitches)
@@ -1213,7 +1227,7 @@ class AssetDiscoveryWorker(QObject):
                 out.append(a)
         return _without_parts(out, part_paths(attached))
 
-    def _group_rgb_triplets(self, assets: list) -> list:
+    def _group_rgb_triplets(self, assets: list, empty_digest: str = "") -> list:
         """Classify each file by dominant channel and merge consecutive R/G/B triplets
         into one asset (red is primary; green/blue ride along). A chunk that does not
         hold one of each channel, or whose three exposures do not show the same frame,
@@ -1222,6 +1236,10 @@ class AssetDiscoveryWorker(QObject):
         An asset that already carries its green and blue exposures keeps them and is
         not re-examined. Grouping runs beside a restore, not instead of it, so files
         the restore knew nothing about still get their chance.
+
+        The files to examine that match *empty_digest* held no set last time and are not
+        narrowband: they stay individual with no read. The summary carries ``digest`` when
+        this outcome is one to remember, and ``remembered`` when it came from the digest.
         """
         import os
 
@@ -1244,18 +1262,37 @@ class AssetDiscoveryWorker(QObject):
         if not assets:
             return assembled
 
+        digest = rgb_files_digest(assets)
+        if digest == empty_digest:
+            summary = {
+                "made": len(assembled),
+                "loose": sum(1 for a in assets if not _is_ir_exposure(a["path"])),
+                "incomplete": 0,
+                "mismatched": 0,
+                "by_time": True,
+                "narrowband": False,
+                "digest": digest,
+                "remembered": True,
+            }
+            self.rgb_grouped.emit(summary)
+            return assembled + assets
+
         by_path = {a["path"]: a for a in assets}
         ordered = sorted(by_path, key=lambda p: os.path.basename(p).lower())
 
-        stamps = self._map_files(ordered, capture_timestamp, lambda p: f"Time {os.path.basename(p)}", _HASH_WORKERS)
+        stamps = self._map_files(
+            ordered, capture_timestamp, lambda p: tr("Reading capture time: {name}", name=os.path.basename(p)), _HASH_WORKERS
+        )
         times = {p: t for p, t in zip(ordered, stamps) if t}
         by_time = len(times) == len(ordered)
         ordered = capture_ordered(ordered, times)
 
         # An infrared exposure shot beside a triplet (`_IR`) stays its own frame: gray, it would
         # classify as a channel and shift every chunk after it.
-        candidates = [p for p in ordered if not os.path.splitext(os.path.basename(p))[0].lower().endswith("_ir")]
-        probes = self._map_files(candidates, probe_frame, lambda p: f"RGB {os.path.basename(p)}", _DECODE_WORKERS)
+        candidates = [p for p in ordered if not _is_ir_exposure(p)]
+        probes = self._map_files(
+            candidates, probe_frame, lambda p: tr("Checking light color: {name}", name=os.path.basename(p)), _DECODE_WORKERS
+        )
         items = [(p, classify_channel(pr.means)) for p, pr in zip(candidates, probes) if pr is not None]
         signatures = {p: pr.signature for p, pr in zip(candidates, probes) if pr is not None}
 
@@ -1298,7 +1335,8 @@ class AssetDiscoveryWorker(QObject):
                 "incomplete": incomplete,
                 "mismatched": mismatched,
                 "by_time": by_time,
-                "narrowband": looks_narrowband([pr.means for pr in probes if pr is not None]),
+                "narrowband": (narrowband := looks_narrowband([pr.means for pr in probes if pr is not None])),
+                "digest": "" if grouped or narrowband else digest,
             }
             logger.warning("RGB scan: %s", summary)
             self.rgb_grouped.emit(summary)

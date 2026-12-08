@@ -37,7 +37,7 @@ NegPy is a film-negative processing desktop app (PyQt6 + WebGPU). Images flow th
 
 `WorkspaceConfig` (`negpy/domain/models.py`) is a frozen dataclass of per-feature configs and the single source of truth for an edit. Change it via `dataclasses.replace`, never mutate. `to_dict`/`from_flat_dict` serialize to one **flat** key namespace, so a duplicate field name across sub-configs silently clobbers.
 
-Edits persist in SQLite (`edits.db`, keyed by content hash), optionally mirrored to `.negpy` sidecars. A sidecar's reserved `sync` key holds its dates and mark, so no config field may take that name. Keep Current mirrors every repository write (`add_write_observer`), so a new write path needs no sidecar code. The DB wins until the user loads a newer, different edit that a sidecar offers; a sidecar fills a DB miss.
+Edits persist in SQLite (`edits.db`, keyed by content hash), optionally mirrored to `.negpy` sidecars. A sidecar's reserved `sync` key holds its dates and mark, so no config field may take that name. Keep Current mirrors every repository write (`add_write_observer`), so a new write path needs no sidecar code. The DB wins until the user loads a newer, different edit that a sidecar offers; a sidecar fills a DB miss. A save of values the app measured or detected is no edit: it passes `measured=True` (or `note_measured_change`), keeps the row's date, and dates a new row `NO_USER_EDIT_AT`, which a sidecar fills like a miss.
 
 **Fingerprints**: discovery reads content hashes through the per-machine `FileHashCache` (`infrastructure/storage/hash_cache.py`). A change to the `file_hashes()` digests bumps `FINGERPRINT_VERSION`, or the cache serves the old hashes.
 

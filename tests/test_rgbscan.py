@@ -719,6 +719,55 @@ def test_grouping_leaves_an_assembled_asset_alone(tmp_path, monkeypatch):
     assert out[0] is assembled
 
 
+def test_grouping_reads_no_file_of_a_set_it_found_empty_before(tmp_path, monkeypatch):
+    from negpy.desktop.workers.render import AssetDiscoveryWorker
+    from negpy.features.rgbscan import logic
+
+    names = ["a_1.raw", "b_1.raw", "c_1.raw", "d_1_IR.raw"]
+    _fake_probes(monkeypatch, {n: RED for n in names})
+    monkeypatch.setattr(logic, "looks_narrowband", lambda means: False)
+    loose = [{"name": n, "path": str(tmp_path / n), "hash": n} for n in names]
+    worker = AssetDiscoveryWorker()
+    reports: list = []
+    worker.rgb_grouped.connect(reports.append)
+
+    worker._group_rgb_triplets(list(loose))
+    digest = reports.pop()["digest"]
+    assert digest
+
+    monkeypatch.setattr(logic, "probe_frame", lambda path: pytest.fail("read a file again"))
+    monkeypatch.setattr(logic, "capture_timestamp", lambda path: pytest.fail("read a file again"))
+    out = worker._group_rgb_triplets(list(reversed(loose)), digest)
+    assert sorted(a["name"] for a in out) == sorted(names)
+    assert reports == [
+        {
+            "made": 0,
+            "loose": 3,
+            "incomplete": 0,
+            "mismatched": 0,
+            "by_time": True,
+            "narrowband": False,
+            "digest": digest,
+            "remembered": True,
+        }
+    ]
+
+
+def test_grouping_does_not_remember_narrowband_files(tmp_path, monkeypatch):
+    from negpy.desktop.workers.render import AssetDiscoveryWorker
+    from negpy.features.rgbscan import logic
+
+    names = ["a_1.raw", "b_1.raw"]
+    _fake_probes(monkeypatch, {n: RED for n in names})
+    monkeypatch.setattr(logic, "looks_narrowband", lambda means: True)
+    worker = AssetDiscoveryWorker()
+    reports: list = []
+    worker.rgb_grouped.connect(reports.append)
+
+    worker._group_rgb_triplets([{"name": n, "path": str(tmp_path / n), "hash": n} for n in names])
+    assert reports[0]["digest"] == ""
+
+
 def test_grouping_passes_over_a_merged_triplet_tiff(tmp_path, monkeypatch):
     from negpy.desktop.workers.render import AssetDiscoveryWorker
     from negpy.services.export.frame_merge import write_merged_frame
