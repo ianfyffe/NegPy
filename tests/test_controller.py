@@ -905,6 +905,48 @@ class TestAppController(unittest.TestCase):
         store["rgbscan_mode"] = False
         self.assertTrue(self.controller._rgb_scan_mode_for_discovery("r1"))
 
+    def test_a_roll_remembers_the_files_trichrome_mode_found_no_set_in(self):
+        from negpy.services.assets import rolls
+
+        self._fake_settings_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Tri-X", [])
+        stamp = rolls.roll_updated_at(repo, roll_id)
+        self.controller._rgb_discovery_roll = roll_id
+        summary = {"made": 0, "loose": 34, "incomplete": 0, "mismatched": 0, "by_time": True, "narrowband": False, "digest": "d1"}
+
+        self.controller._on_rgb_grouped(summary)
+        self.assertEqual(rolls.trichrome_empty_digest(repo, roll_id), "d1")
+        self.assertEqual(rolls.roll_updated_at(repo, roll_id), stamp)
+        self.assertNotIn(rolls.TRICHROME_EMPTY, rolls.portable_state(rolls.roll_for_id(repo, roll_id)))
+
+        self.controller._on_rgb_grouped({**summary, "made": 3, "digest": ""})
+        self.assertEqual(rolls.trichrome_empty_digest(repo, roll_id), "")
+
+    def test_changing_trichrome_mode_forgets_the_remembered_files(self):
+        from negpy.services.assets import rolls
+
+        self._fake_settings_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Tri-X", [])
+        rolls.set_trichrome_empty_digest(repo, roll_id, "d1")
+        self.controller.session.state.active_roll_id = roll_id
+        self.controller.session.state.uploaded_files = []
+
+        self.controller.set_rgb_scan_mode(True)
+        self.assertEqual(rolls.trichrome_empty_digest(repo, roll_id), "")
+
+    def test_a_restored_session_never_allows_the_empty_trichrome_report(self):
+        self._fake_settings_store()
+        self.controller.request_asset_discovery = MagicMock()
+        with (
+            patch.object(self.controller, "saved_session_paths", return_value=["/p/a.nef"]),
+            patch.object(self.controller, "_restored_roll_id", return_value=None),
+            patch.object(self.controller, "_follow_moved_rolls"),
+        ):
+            self.controller.restore_session()
+        self.assertNotIn("announce_rgb", self.controller.request_asset_discovery.call_args.kwargs)
+
     def test_discovery_with_no_roll_records_nothing(self):
         store = self._fake_settings_store()
         store["rgbscan_mode"] = True
@@ -2816,7 +2858,8 @@ class TestAppController(unittest.TestCase):
 
         self.assertIs(state.config.process.source_color, True)
         self.assertEqual(state.config.process.process_mode, ProcessMode.BW)
-        self.assertTrue(state.is_dirty)
+        self.assertFalse(state.is_dirty)
+        self.mock_session_manager.note_measured_change.assert_called_once()
 
     def test_the_decode_orientation_reaches_the_render_for_the_flat_field(self):
         import numpy as np
@@ -7975,6 +8018,7 @@ class TestLibrarySearch(unittest.TestCase):
             with patch.object(self.controller, "request_asset_discovery") as discovery:
                 self.controller.open_library_folder("/photos/roll_a")
                 self.assertTrue(discovery.call_args.kwargs["replace_existing"])
+                self.assertTrue(discovery.call_args.kwargs["announce_rgb"])
 
                 self.controller.open_library_folder("/photos/roll_a", add_to_session=True)
                 self.assertFalse(discovery.call_args.kwargs["replace_existing"])
@@ -8140,7 +8184,7 @@ class TestLibrarySearch(unittest.TestCase):
         with patch.object(self.controller, "request_asset_discovery") as discovery:
             self.controller.open_roll(roll_id)
 
-        discovery.assert_called_once_with(["/photos/roll_a"], auto_open=True, replace_existing=True)
+        discovery.assert_called_once_with(["/photos/roll_a"], auto_open=True, replace_existing=True, announce_rgb=True)
         self.assertEqual(self.controller.state.active_roll_id, roll_id)
 
     @patch("negpy.desktop.controller.os.path.isdir", new=lambda _path: True)
@@ -8340,7 +8384,7 @@ class TestLibrarySearch(unittest.TestCase):
         with patch.object(self.controller, "request_asset_discovery") as discovery:
             self.controller.open_roll(roll_id)
 
-        discovery.assert_called_once_with(["/a.nef", "/b.nef"], auto_open=True, replace_existing=True)
+        discovery.assert_called_once_with(["/a.nef", "/b.nef"], auto_open=True, replace_existing=True, announce_rgb=True)
 
     def test_open_roll_reports_an_unknown_id(self):
         self._dict_repo()

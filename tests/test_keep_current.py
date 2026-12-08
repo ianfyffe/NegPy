@@ -22,7 +22,7 @@ def ctl(tmp_path):
     repo = StorageRepository(str(tmp_path / "edits.db"), str(tmp_path / "settings.db"))
     repo.initialize()
     session = MagicMock(spec=DesktopSessionManager)
-    session.state = AppState()
+    session.state = AppState(keep_sidecars_current=False)
     session.repo = repo
     session.asset_model = MagicMock()
     with (
@@ -62,6 +62,10 @@ def _sidecar(path: str):
         return None
     with open(side, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def test_keep_current_is_on_until_the_user_turns_it_off():
+    assert AppState().keep_sidecars_current is True
 
 
 def test_keep_current_persists_emits_and_writes_the_frame_on_screen(ctl):
@@ -319,3 +323,84 @@ def test_export_sidecars_writes_the_roll_file(ctl, tmp_path):
     ctl._write_edit_sidecars(ctl.state.uploaded_files)
 
     assert _roll_file(tmp_path)["roll"]["defaults"] == {"hue_trim": 2.0}
+
+
+def test_turning_keep_current_on_writes_every_loaded_frame(ctl):
+    a, b = ctl.state.uploaded_files
+    for frame in (a, b):
+        ctl.session.repo.save_file_settings(frame["hash"], WorkspaceConfig(), file_path=frame["path"])
+
+    ctl.set_keep_sidecars_current(True)
+    ctl.flush_sidecars()
+
+    assert _sidecar(a["path"]) is not None and _sidecar(b["path"]) is not None
+
+
+def test_discovery_writes_the_edits_made_while_keep_current_was_off(ctl):
+    a, b = ctl.state.uploaded_files
+    ctl.session.repo.save_file_settings("ha", _density(0.7), file_path=a["path"], updated_at=300.0)
+    ctl.session.repo.save_file_settings("hb", _density(0.7), file_path=b["path"], updated_at=300.0)
+    _dated(b["path"], saved_at=100.0)
+    ctl.state.keep_sidecars_current = True
+
+    ctl._apply_sidecar_plan([a, b], None)
+    ctl.flush_sidecars()
+
+    assert _sidecar(a["path"])["sync"]["saved_at"] == 300.0
+    assert _sidecar(b["path"])["density"] == 0.7
+
+
+def test_a_fill_leaves_the_open_frame_to_its_live_edit(ctl):
+    from negpy.services.assets.sidecar import NO_USER_EDIT_AT
+
+    a, b = ctl.state.uploaded_files
+    for frame in (a, b):
+        ctl.session.repo.save_file_settings(frame["hash"], WorkspaceConfig(), file_path=frame["path"], updated_at=NO_USER_EDIT_AT)
+        _dated(frame["path"], _density(0.7), saved_at=200.0)
+    ctl.state.current_file_hash = "ha"
+
+    ctl._apply_sidecar_plan([a, b], None)
+
+    assert ctl.session.repo.load_file_updated_at("ha") == NO_USER_EDIT_AT
+    assert ctl.session.repo.load_file_updated_at("hb") == 200.0
+    assert ctl.session.repo.load_file_settings("hb").exposure.density == 0.7
+
+
+def test_a_refused_write_is_shown_once_and_tried_again(ctl, monkeypatch):
+    from negpy.services.assets import sidecar
+
+    a, _ = ctl.state.uploaded_files
+    ctl.session.repo.save_file_settings("ha", WorkspaceConfig(), file_path=a["path"])
+    ctl.state.keep_sidecars_current = True
+    write = sidecar.write_payload
+
+    def refuse(path, payload):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(sidecar, "write_payload", refuse)
+    ctl._queue_sidecar("ha", a["path"])
+    ctl.flush_sidecars()
+    ctl.flush_sidecars()
+
+    assert ctl.set_status.call_count == 1
+    assert ctl.set_status.call_args.kwargs["kind"] == "error"
+    assert ctl._sidecar_retry_timer.isActive()
+
+    monkeypatch.setattr(sidecar, "write_payload", write)
+    monkeypatch.setattr(sidecar.SidecarMirror, "RETRY_S", 0.0)
+    ctl.flush_sidecars()
+
+    assert _sidecar(a["path"]) is not None
+    assert not ctl._sidecar_retry_timer.isActive()
+
+
+def test_export_sidecars_writes_a_rejected_frame(ctl):
+    a, b = ctl.state.uploaded_files
+    b["excluded"] = True
+    for frame in (a, b):
+        ctl.session.repo.save_file_settings(frame["hash"], WorkspaceConfig(), file_path=frame["path"])
+    ctl.session.asset_model.visible_actual_indices_ordered.return_value = [0, 1]
+
+    ctl.export_edit_sidecars()
+
+    assert _sidecar(a["path"]) is not None and _sidecar(b["path"]) is not None

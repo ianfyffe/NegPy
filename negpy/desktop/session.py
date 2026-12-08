@@ -65,7 +65,7 @@ from negpy.services.assets import semantic_model
 from negpy.services.assets.rolls import unforked_hash
 from negpy.services.assets.migrations.roll_fields import with_frame_seed
 from negpy.services.assets.search import facts_for, match, parse_query
-from negpy.services.assets.sidecar import load_or_promote
+from negpy.services.assets.sidecar import NO_USER_EDIT_AT, load_or_promote
 from negpy.services.assets.thumbnails import asset_thumbnail_key
 
 
@@ -408,7 +408,7 @@ class AppState:
     bake_on_export: bool = False
 
     # Keep Current: keep each frame's .negpy sidecar equal to its saved edit and mark, app-wide.
-    keep_sidecars_current: bool = False
+    keep_sidecars_current: bool = True
 
     @property
     def local_hidden_masks(self) -> set:
@@ -1063,6 +1063,9 @@ class DesktopSessionManager(QObject):
     file_selected = pyqtSignal(str)  # Emits file path when active file changes
     session_emptied = pyqtSignal()  # Last file removed — the viewer must blank the stale frame
 
+    # The live config holds a measured value that is not saved yet.
+    _measured_dirty = False
+
     @property
     def _config_dirty(self) -> bool:
         return self.state.is_dirty
@@ -1070,6 +1073,27 @@ class DesktopSessionManager(QObject):
     @_config_dirty.setter
     def _config_dirty(self, value: bool) -> None:
         self.state.is_dirty = value
+        if not value:
+            self._measured_dirty = False
+
+    def note_measured_change(self) -> None:
+        """The live config took a value the app measured or detected. It is saved on leaving the frame, as no edit of the user's."""
+        self._measured_dirty = True
+
+    def _measured_date(self, file_hash: str) -> float:
+        """The date a measured save keeps: the row's own, or the one that marks a row with no edit of the user's."""
+        saved_at = self.repo.load_file_updated_at(file_hash)
+        return NO_USER_EDIT_AT if saved_at is None else saved_at
+
+    def _save_live_config(self) -> bool:
+        """Save the open frame's unsaved config. A change that was only measured keeps the row's date. False with nothing to save."""
+        file_hash = self.state.current_file_hash
+        if not file_hash or not (self._config_dirty or self._measured_dirty):
+            return False
+        dated = {} if self._config_dirty else {"updated_at": self._measured_date(file_hash)}
+        self.repo.save_file_settings(file_hash, self.state.config, file_path=self.state.current_file_path or "", **dated)
+        self.settings_saved.emit()
+        return True
 
     def __init__(self, repo: StorageRepository):
         super().__init__()
@@ -1686,11 +1710,7 @@ class DesktopSessionManager(QObject):
             if self.state.current_file_hash:
                 self.end_frame_previews()
                 self._commit_preview()
-                if self._config_dirty:
-                    self.repo.save_file_settings(
-                        self.state.current_file_hash, self.state.config, file_path=self.state.current_file_path or ""
-                    )
-                    self.settings_saved.emit()
+                self._save_live_config()
                 # Re-entry resumes at the top stored step, so the live config must be that step.
                 if 0 < self.state.undo_index == self.state.max_history_index:
                     self.repo.save_history_step(self.state.current_file_hash, self.state.undo_index, self.state.config)
@@ -2184,9 +2204,17 @@ class DesktopSessionManager(QObject):
         if display_idx > 0:
             self.select_file(self.asset_model.display_to_actual(display_idx - 1))
 
-    def update_config(self, config: WorkspaceConfig, persist: bool = False, render: bool = True, record_history: bool = True) -> None:
+    def update_config(
+        self,
+        config: WorkspaceConfig,
+        persist: bool = False,
+        render: bool = True,
+        record_history: bool = True,
+        measured: bool = False,
+    ) -> None:
         """
-        Updates global config and optionally saves to disk.
+        Updates global config and optionally saves to disk. *measured* marks values a render measured:
+        the save keeps the row's date, and a new row is dated as holding no edit of the user's.
         """
         if persist and record_history and self._batch is None:
             # An edit after a batch: undoing the batch now would take this edit with it.
@@ -2229,10 +2257,13 @@ class DesktopSessionManager(QObject):
             self.history_changed.emit()
 
         if persist:
-            self._config_dirty = True
+            # A measured save is complete here; a dirty flag would save it again, dated now, on leaving the frame.
+            if not measured:
+                self._config_dirty = True
             self._persist_sticky_settings(config)
             if self.state.current_file_hash:
-                self.repo.save_file_settings(self.state.current_file_hash, config, file_path=self.state.current_file_path or "")
+                dated = {"updated_at": self._measured_date(self.state.current_file_hash)} if measured else {}
+                self.repo.save_file_settings(self.state.current_file_hash, config, file_path=self.state.current_file_path or "", **dated)
                 self.settings_saved.emit()
                 self.refresh_average_marks({self.state.current_file_hash})
 
@@ -2865,9 +2896,7 @@ class DesktopSessionManager(QObject):
 
     def save_active_edit(self) -> None:
         """Write the open frame's unsaved edit, so a batch reading the DB sees it."""
-        if self.state.current_file_hash and self._config_dirty:
-            self.repo.save_file_settings(self.state.current_file_hash, self.state.config, file_path=self.state.current_file_path or "")
-            self.settings_saved.emit()
+        if self._save_live_config():
             self._config_dirty = False
 
     def replace_assets(self, replacements: Dict[int, dict]) -> None:

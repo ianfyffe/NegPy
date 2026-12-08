@@ -608,7 +608,7 @@ def test_the_mirror_finds_the_path_of_a_save_that_gave_none(tmp_path, repo):
     assert os.path.exists(sidecar_path_for(src))
 
 
-def test_the_mirror_gives_up_on_a_folder_that_refuses_a_write(tmp_path, repo, monkeypatch):
+def test_the_mirror_keeps_what_a_folder_refused_and_tries_again_later(tmp_path, repo, monkeypatch):
     from negpy.services.assets import sidecar
     from negpy.services.assets.sidecar import SidecarMirror
 
@@ -616,6 +616,7 @@ def test_the_mirror_gives_up_on_a_folder_that_refuses_a_write(tmp_path, repo, mo
     for file_hash, src in (("ha", a), ("hb", b)):
         repo.save_file_settings(file_hash, _rich_config(), file_path=src)
     calls = []
+    write = sidecar.write_payload
 
     def refuse(path, payload):
         calls.append(path)
@@ -628,6 +629,77 @@ def test_the_mirror_gives_up_on_a_folder_that_refuses_a_write(tmp_path, repo, mo
 
     assert mirror.flush() == (0, 1)
     assert len(calls) == 1
+    assert mirror.failed_folders == {str(tmp_path)}
+    assert mirror.pending() == 2
+
+    monkeypatch.setattr(sidecar, "write_payload", write)
+    assert mirror.flush() == (0, 0)
+    assert mirror.pending() == 2
+
+    monkeypatch.setattr(SidecarMirror, "RETRY_S", 0.0)
+    assert mirror.flush() == (2, 0)
+    assert mirror.pending() == 0
+    assert os.path.exists(sidecar_path_for(a)) and os.path.exists(sidecar_path_for(b))
+
+
+def test_the_mirror_keeps_a_frame_whose_folder_is_out_of_reach(tmp_path, repo, monkeypatch):
+    from negpy.services.assets.sidecar import SidecarMirror
+
+    src = str(tmp_path / "share" / "a.NEF")
+    repo.save_file_settings("h", _rich_config(), file_path=src)
+    mirror = SidecarMirror(repo)
+    mirror.queue("h", src)
+
+    assert mirror.flush() == (0, 1)
+    assert mirror.pending() == 1
+
+    os.makedirs(os.path.dirname(src))
+    _source(tmp_path / "share")
+    monkeypatch.setattr(SidecarMirror, "RETRY_S", 0.0)
+    assert mirror.flush() == (1, 0)
+
+
+def test_a_row_that_holds_only_measurements_is_no_edit_to_a_sidecar(tmp_path, repo):
+    from negpy.services.assets.sidecar import NO_USER_EDIT_AT, apply_sidecar_plan, offers_from_plan, plan_frame_sidecars
+
+    src = _source(tmp_path)
+    repo.save_file_settings("h", WorkspaceConfig(), file_path=src, updated_at=NO_USER_EDIT_AT)
+
+    assert _flush(repo, ("h", src)) == (0, 0)
+    assert not os.path.exists(sidecar_path_for(src))
+
+    _dated(src, _rich_config(), saved_at=200.0)
+    plan = plan_frame_sidecars(repo, [_frame(src)])
+
+    assert offers_from_plan(repo, plan) == []
+    assert apply_sidecar_plan(repo, plan) == (["h"], [])
+    assert repo.load_file_settings("h").exposure.density == 0.42
+    assert repo.load_file_updated_at("h") == 200.0
+
+
+def test_an_exported_row_of_measurements_is_undated(tmp_path, repo):
+    from negpy.services.assets.sidecar import NO_USER_EDIT_AT, sync_from_repo
+
+    repo.save_file_settings("h", WorkspaceConfig(), file_path="/r/a.NEF", updated_at=NO_USER_EDIT_AT)
+
+    assert sync_from_repo(repo, "h").saved_at is None
+
+
+def test_a_plan_lists_the_frames_whose_file_is_behind(tmp_path, repo):
+    from negpy.services.assets.sidecar import plan_frame_sidecars
+
+    none, older, same, newer, unsaved = (_source(tmp_path, n) for n in ("a.NEF", "b.NEF", "c.NEF", "d.NEF", "e.NEF"))
+    for file_hash, src in (("ha", none), ("hb", older), ("hc", same), ("hd", newer)):
+        repo.save_file_settings(file_hash, _rich_config(), file_path=src, updated_at=200.0)
+    _dated(older, _rich_config(), saved_at=100.0)
+    _dated(same, _rich_config(), saved_at=200.0)
+    _dated(newer, _rich_config(), saved_at=300.0)
+    frames = [_frame(src, h) for src, h in ((none, "ha"), (older, "hb"), (same, "hc"), (newer, "hd"), (unsaved, "he"))]
+
+    plan = plan_frame_sidecars(repo, frames)
+
+    assert [a["hash"] for a in plan.behind] == ["ha", "hb"]
+    assert plan.without_edits_for(lambda a: a["hash"] != "ha").behind == [frames[1]]
 
 
 def test_each_saved_edit_and_mark_reaches_the_write_observer(repo):

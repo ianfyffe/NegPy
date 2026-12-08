@@ -909,6 +909,67 @@ class TestThumbnailRefreshController:
         self.controller.state.stale_thumbnails.clear()
         assert self._seed() == set()
 
+    def test_seeding_flags_a_quick_thumbnail_of_a_frame_with_a_saved_edit(self) -> None:
+        from negpy.services.assets.thumbnail_fingerprint import QUICK
+        from negpy.services.assets.thumbnails import asset_thumbnail_key
+
+        self.session.repo.saved_hashes.side_effect = lambda hashes: {"other", "third"} & set(hashes)
+        self._save("other", QUICK)
+        self._save("third", None)
+        self.controller.state.thumbnails[asset_thumbnail_key(self.files[2])] = object()
+        assert self._seed() == {"other"}
+
+    def test_seeding_asks_for_saved_edits_once_per_chunk(self) -> None:
+        from negpy.desktop.controller import _STALE_SEED_CHUNK
+        from negpy.services.assets.thumbnail_fingerprint import QUICK
+
+        self.session.repo.saved_hashes.return_value = set()
+        self.files.extend(
+            {"name": f"f{i}.dng", "path": f"/roll/f{i}.dng", "hash": f"f{i}", "diptych": False} for i in range(_STALE_SEED_CHUNK * 2 - 3)
+        )
+        for asset in self.files[1:]:
+            self._save(asset["hash"], QUICK)
+        self._seed()
+        assert self.session.repo.saved_hashes.call_count == 2
+
+    def test_a_saved_edit_whose_first_thumbnail_is_queued_is_seeded_when_it_lands(self) -> None:
+        from negpy.services.assets.thumbnail_fingerprint import QUICK
+        from negpy.services.assets.thumbnails import asset_thumbnail_key
+
+        self.session.repo.saved_hashes.side_effect = lambda hashes: {"other"} & set(hashes)
+        self.controller._thumbnail_queue_active = True
+        assert self._seed() == set()
+
+        self._save("other", QUICK)
+        with (
+            patch("negpy.desktop.controller.QTimer.singleShot", side_effect=lambda _ms, fn: fn()),
+            patch.object(self.controller, "generate_missing_embeddings"),
+        ):
+            self.controller._on_thumbnail_activity("")
+        assert self.controller.state.stale_thumbnails == {asset_thumbnail_key(self.files[1])}
+        assert self.controller._stale_seed_deferred == []
+
+    def test_a_frame_a_sidecar_filled_renders_while_automatic_updates_are_off(self) -> None:
+        from negpy.services.assets.thumbnail_fingerprint import QUICK
+
+        self.session.repo.saved_hashes.side_effect = lambda hashes: {"other"} & set(hashes)
+        self._save("other", QUICK)
+        self._save("third", "some-older-render")
+        self.controller._sidecar_filled = {"other"}
+        assert self._refreshed_on_seed() == [["other"]]
+        assert self.controller._sidecar_filled == set()
+        assert self._refreshed_on_seed() == []
+
+    def test_a_sidecar_fill_is_remembered_for_its_first_render(self) -> None:
+        from negpy.services.assets.sidecar import SidecarPlan
+
+        with (
+            patch("negpy.desktop.controller.apply_sidecar_plan", return_value=(["other"], [])),
+            patch("negpy.desktop.controller.offers_from_plan", return_value=[]),
+        ):
+            self.controller._apply_sidecar_plan(self.files, SidecarPlan())
+        assert self.controller._sidecar_filled == {"other"}
+
     def test_seeding_skips_the_active_frame_and_diptych_rows(self) -> None:
         self._save("active", "some-older-render")
         self._save("other", "some-older-render")

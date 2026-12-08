@@ -432,6 +432,7 @@ class _DiscoveryRequest:
     skip_paths: frozenset = frozenset()
     user_add: bool = False
     select_path: Optional[str] = None
+    roll_id: Optional[str] = None
 
 
 # Sections a scan peek shows itself or that never reach the pixels; an edit to any other section ends the peek.
@@ -808,6 +809,7 @@ class AppController(QObject):
         self._replace_after_discovery = False
         self._reselect_after_discovery: Optional[str] = None
         self._announce_rgb = False
+        self._rgb_discovery_roll: Optional[str] = None
         self._user_add_after_discovery = False
         self._extras_notice: Optional[str] = None
         self._pending_capture_imports: Dict[str, _PendingCaptureImport] = {}
@@ -858,7 +860,12 @@ class AppController(QObject):
         # Hashes a pre-emption cut short, retried once the pre-empting batch is done.
         self._thumbnail_render_resume: set[str] = set()
         self._stale_seed_pending: list[dict] = []
+        # Frames with a saved edit whose first thumbnail is still in the queue; seeded again when it lands.
+        self._stale_seed_deferred: list[dict] = []
+        # Hashes a sidecar filled in a discovery: their first render does not wait for automatic updates.
+        self._sidecar_filled: set[str] = set()
         self._dotted_refresh_waiting = False
+        self._dotted_refresh_filled_only = False
         # True between cancel_thumbnail_refresh() and the worker's cancelled signal
         # landing — marks that cancellation as a user stop, not a pre-emption, so the
         # cancelled handler discards the backlog instead of resuming it.
@@ -1370,6 +1377,11 @@ class AppController(QObject):
         self._sidecar_flush_timer.setSingleShot(True)
         self._sidecar_flush_timer.setInterval(SIDECAR_FLUSH_MS)
         self._sidecar_flush_timer.timeout.connect(self.flush_sidecars)
+        self._sidecar_retry_timer = QTimer(self)
+        self._sidecar_retry_timer.setSingleShot(True)
+        self._sidecar_retry_timer.setInterval(int(SidecarMirror.RETRY_S * 1000))
+        self._sidecar_retry_timer.timeout.connect(self.flush_sidecars)
+        self._sidecar_failures_shown: set[str] = set()
         self._edit_saved.connect(self._queue_sidecar)
         add_write_observer = getattr(self.session.repo, "add_write_observer", None)
         if add_write_observer is not None:
@@ -1564,8 +1576,11 @@ class AppController(QObject):
             # Thumbnails first: each file's preview is on disk by now, so the embedding
             # pass reuses it instead of decoding the RAW a second time.
             self.generate_missing_embeddings()
+            if self._stale_seed_deferred:
+                deferred, self._stale_seed_deferred = self._stale_seed_deferred, []
+                self._seed_stale_thumbnails(deferred)
             if self._dotted_refresh_waiting:
-                self._refresh_dotted_thumbnails()
+                self._refresh_dotted_thumbnails(filled_only=self._dotted_refresh_filled_only)
 
     def embed_search_query(self, text: str) -> Optional[np.ndarray]:
         """Embeds free text for search-by-meaning ranking. None if the model is not
@@ -1929,7 +1944,7 @@ class AppController(QObject):
 
         `replace_existing` rebuilds the asset list from the results and reselects `reselect_path`.
         `announce_rgb` allows the modal report when RGB Scan assembles nothing: set it only where the
-        user just asked for this folder or turned the mode on, never on a restored session.
+        user just asked for this folder or roll or turned the mode on, never on a restored session.
         `hot_folder` marks a Hot Folder poll and drives `hot_folder_sequence_active`.
         `user_add` marks Add Files, Add Folder and a drop: the files the open folder roll cannot hold
         are reported.
@@ -1957,6 +1972,7 @@ class AppController(QObject):
             skip_paths=rolls.excluded_paths(self.session.repo, [p for p in paths if os.path.isdir(p)]),
             user_add=user_add,
             select_path=select_path,
+            roll_id=active_roll_id,
         )
         if self._discovery_running:
             self._pending_asset_discoveries.append(request)
@@ -1991,6 +2007,7 @@ class AppController(QObject):
         self._user_add_after_discovery = request.user_add
         self._select_after_discovery = request.select_path
         self._active_discovery_keys = frozenset(_capture_import_key(path) for path in request.paths)
+        self._rgb_discovery_roll = request.roll_id
         self.set_status(tr("Scanning for assets…"))
         stitches, merges = restore_maps(self.session.repo)
         # Saved groupings skip the raw read. A requested one wins unless it names the same pair: the saved record carries the hashes
@@ -2016,6 +2033,7 @@ class AppController(QObject):
             half_frame_profiles=request.half_frame_profiles,
             half_frame_overrides=request.half_frame_overrides,
             skip_paths=request.skip_paths,
+            rgb_empty_digest=rolls.trichrome_empty_digest(self.session.repo, request.roll_id) if request.rgb_scan else "",
         )
         self.asset_discovery_requested.emit(task)
 
@@ -2172,6 +2190,7 @@ class AppController(QObject):
             auto_open=True,
             replace_existing=not add_to_session,
             reselect_path=self.state.current_file_path if add_to_session else None,
+            announce_rgb=True,
         )
 
     def open_roll(self, roll_id: str) -> None:
@@ -2203,7 +2222,7 @@ class AppController(QObject):
             return
         self.state.active_roll_id = roll_id
         self._announce_roll_modes(roll_id)
-        self.request_asset_discovery(paths, auto_open=True, replace_existing=True)
+        self.request_asset_discovery(paths, auto_open=True, replace_existing=True, announce_rgb=True)
 
     def create_roll_from_session(self, name: str) -> Optional[str]:
         """Save the frames currently in the Film Strip as a new virtual roll: a roll
@@ -2474,6 +2493,8 @@ class AppController(QObject):
     def set_rgb_scan_mode(self, enabled: bool) -> None:
         """Persist Trichrome Mode for the active roll and regroup the loaded files in place."""
         self._save_rgb_scan_mode(enabled, self.state.active_roll_id)
+        if self.state.active_roll_id:
+            rolls.set_trichrome_empty_digest(self.session.repo, self.state.active_roll_id, "")
         files = self.session.state.uploaded_files
         if not files:
             return
@@ -2968,8 +2989,11 @@ class AppController(QObject):
 
         A partial result is a status line. Assembling nothing is a dead end the user
         cannot diagnose from a filmstrip of loose frames, so that is modal — but only
-        when they just opened the folder or turned the mode on, never on a restore.
+        when they just opened the folder or roll or turned the mode on, never on a restore.
+        A roll remembers files that hold no set, so a restore does not read them again.
         """
+        if self._rgb_discovery_roll:
+            rolls.set_trichrome_empty_digest(self.session.repo, self._rgb_discovery_roll, summary.get("digest", ""))
         notice = rgb_grouping_notice(summary["made"], summary["loose"], summary["incomplete"], summary["mismatched"], summary["by_time"])
         if notice:
             self.set_status(notice, 12000)
@@ -3008,6 +3032,7 @@ class AppController(QObject):
         for key in set(self.state.thumbnails) - keys:
             del self.state.thumbnails[key]
         self.state.stale_thumbnails &= keys
+        self._sidecar_filled &= hashes
         for h in set(self.state.embeddings) - hashes:
             del self.state.embeddings[h]
         for h in set(self.state.source_exif) - hashes:
@@ -3746,7 +3771,7 @@ class AppController(QObject):
             return
         path = self.state.current_file_path or ""
         self.state.config = with_scanner_positive_default(with_process_mode(self.state.config, detected_mode), path)
-        self.state.is_dirty = True
+        self.session.note_measured_change()
         if positive_decode(self.state.config.process) and path:
             # The buffer was decoded for the transfer; a finished image's Positive decodes by its encoding.
             QTimer.singleShot(0, lambda: self._reload_if_open(path))
@@ -3762,7 +3787,7 @@ class AppController(QObject):
         if source_color is None or process.source_color is not None:
             return
         self.state.config = replace(self.state.config, process=replace(process, source_color=source_color))
-        self.state.is_dirty = True
+        self.session.note_measured_change()
 
     def toggle_hq_preview(self) -> None:
         # Resolution is in the memo key: every entry is now a permanent miss holding a
@@ -5273,10 +5298,12 @@ class AppController(QObject):
         return thumbnail_is_current(stored, self.thumbnail_fingerprint_for(config))
 
     def _seed_stale_thumbnails(self, assets: list[dict], *, restart: bool = False) -> None:
-        """Flag real fingerprint mismatches only: a quick or unfingerprinted thumbnail gets no stale dot."""
+        """Flag a fingerprint mismatch, and a quick thumbnail of a frame with a saved edit. A quick
+        thumbnail with no saved edit and an unfingerprinted one get no stale dot."""
         was_idle = not self._stale_seed_pending
         if restart:
             self._stale_seed_pending = []
+            self._stale_seed_deferred = []
         self._stale_seed_pending.extend(assets)
         if was_idle or restart:
             QTimer.singleShot(0, self._seed_stale_chunk)
@@ -5286,6 +5313,7 @@ class AppController(QObject):
         del self._stale_seed_pending[:_STALE_SEED_CHUNK]
         loaded = {a.get("hash") for a in self.state.uploaded_files}
         flagged = False
+        unrendered: list[tuple[dict, str, Optional[str]]] = []
         for asset in chunk:
             asset_hash = asset.get("hash")
             if asset_hash not in loaded or asset_hash == self.state.current_file_hash:
@@ -5297,31 +5325,50 @@ class AppController(QObject):
                 continue
             stored = self.asset_store.get_thumbnail_fingerprint(key)
             if stored is None or stored == THUMB_QUICK:
-                continue
-            if not self._thumbnail_matches(asset, stored):
+                unrendered.append((asset, key, stored))
+            elif not self._thumbnail_matches(asset, stored):
                 self.state.stale_thumbnails.add(key)
                 flagged = True
+        saved = self.session.repo.saved_hashes([a["hash"] for a, _key, _stored in unrendered]) if unrendered else ()
+        for asset, key, stored in unrendered:
+            if asset["hash"] not in saved:
+                continue
+            if stored == THUMB_QUICK:
+                self.state.stale_thumbnails.add(key)
+                flagged = True
+            elif key not in self.state.thumbnails:
+                self._stale_seed_deferred.append(asset)
         if flagged:
             self.session.asset_model.refresh()
         if self._stale_seed_pending:
             QTimer.singleShot(0, self._seed_stale_chunk)
         elif self.state.auto_thumbnail_refresh:
             self._refresh_dotted_thumbnails()
+        elif self._sidecar_filled:
+            self._refresh_dotted_thumbnails(filled_only=True)
 
     def _on_auto_thumbnail_refresh_changed(self, on: bool) -> None:
         if on:
             self._refresh_dotted_thumbnails()
 
-    def _refresh_dotted_thumbnails(self) -> None:
-        """Renders every loaded frame that shows a stale dot, except frames already in flight.
+    def _refresh_dotted_thumbnails(self, *, filled_only: bool = False) -> None:
+        """Renders every loaded frame that shows a stale dot, except frames already in flight;
+        with *filled_only*, only the frames a sidecar filled in a discovery.
         Waits for the first-thumbnail queue to go idle, so a roll's load decodes come first."""
         if self._thumbnail_queue_active:
+            self._dotted_refresh_filled_only = filled_only and (self._dotted_refresh_filled_only or not self._dotted_refresh_waiting)
             self._dotted_refresh_waiting = True
             return
         self._dotted_refresh_waiting = False
         stale = self.state.stale_thumbnails
         in_flight = self._thumbnail_render_pending if self._thumbnail_render_running else set()
         hashes = [a["hash"] for a in self.state.uploaded_files if asset_thumbnail_key(a) in stale and a["hash"] not in in_flight]
+        if filled_only:
+            hashes = [h for h in hashes if h in self._sidecar_filled]
+        if self._stale_seed_pending or self._stale_seed_deferred:
+            self._sidecar_filled.difference_update(hashes)
+        else:
+            self._sidecar_filled.clear()
         if hashes:
             self.refresh_thumbnails_for(hashes)
 
@@ -9120,14 +9167,16 @@ class AppController(QObject):
         self.linear_output_changed.emit(enabled)
 
     def set_keep_sidecars_current(self, enabled: bool) -> None:
-        """Toggle the app-wide Keep Current. Turning it on writes the frame on screen without waiting for its next save."""
+        """Toggle the app-wide Keep Current. Turning it on writes every loaded frame whose file is not current."""
         if self.state.keep_sidecars_current == enabled:
             return
         self.state.keep_sidecars_current = enabled
         self.session.repo.save_global_setting("keep_sidecars_current", enabled)
         self.keep_sidecars_current_changed.emit(enabled)
-        if enabled and self.state.current_file_hash:
-            self._queue_sidecar(self.state.current_file_hash, self.state.current_file_path or "")
+        if enabled:
+            for f in self.state.uploaded_files:
+                if not (f.get("hdr_paths") or f.get("stitch_paths")):
+                    self._queue_sidecar(f["hash"], f["path"])
 
     def _queue_sidecar(self, file_hash: str, file_path: str) -> None:
         if not self.state.keep_sidecars_current:
@@ -9146,7 +9195,21 @@ class AppController(QObject):
         """Write every queued Keep Current sidecar now, and the roll file of each loaded folder. Safe with nothing queued."""
         self._sidecar_flush_timer.stop()
         loaded = {os.path.dirname(f["path"]) for f in self.state.uploaded_files if f.get("path")}
-        self._sidecar_mirror.flush(loaded if self.state.keep_sidecars_current else ())
+        mirror = self._sidecar_mirror
+        mirror.flush(loaded if self.state.keep_sidecars_current else ())
+        for folder in sorted(mirror.failed_folders - self._sidecar_failures_shown):
+            self.set_status(
+                tr(
+                    "Keep Current cannot write to {folder}. Check the folder. NegPy tries again.", folder=os.path.basename(folder) or folder
+                ),
+                8000,
+                kind="error",
+            )
+        self._sidecar_failures_shown = (self._sidecar_failures_shown | mirror.failed_folders) if mirror.pending() else set()
+        if mirror.pending():
+            self._sidecar_retry_timer.start()
+        else:
+            self._sidecar_retry_timer.stop()
 
     def _read_roll_sidecars(self, paths: List[str]) -> None:
         """Read the roll file of each folder roll *paths* hold, before discovery, which its modes and
@@ -9183,7 +9246,14 @@ class AppController(QObject):
             forked = {(a["path"], int(a.get("half") or 0)) for a in assets if "#roll:" in a["hash"]}
             if forked:
                 plan = plan.without_edits_for(lambda a: (a["path"], int(a.get("half") or 0)) not in forked)
+        # The open frame's edit is live in memory, so its next save would write over a fill.
+        current = self.state.current_file_hash
+        if current:
+            plan = plan.without_edits_for(lambda a: a["hash"] != current)
         filled, _merged = apply_sidecar_plan(repo, plan)
+        self._sidecar_filled.update(filled)
+        for asset in plan.behind:
+            self._queue_sidecar(asset["hash"], asset["path"])
         self._lock_diverged_without_roll_file([(asset, config) for asset, config, _at in plan.fill if asset["hash"] in filled])
         roll_offers = [o for o in self._pending_roll_offers.values() if o.saved_at > (rolls.roll_updated_at(repo, o.roll_id) or 0.0)]
         self._pending_roll_offers = {}
@@ -10458,12 +10528,8 @@ class AppController(QObject):
         return written, failed, skipped
 
     def export_edit_sidecars(self) -> None:
-        """Explicit batch sidecar export for all visible files (ignores the on-export toggle)."""
-        visible_files = [
-            self.state.uploaded_files[i]
-            for i in self.session.asset_model.visible_actual_indices_ordered()
-            if not self.state.uploaded_files[i].get("excluded")
-        ]
+        """Explicit batch sidecar export for all visible files, rejects included (ignores the on-export toggle)."""
+        visible_files = [self.state.uploaded_files[i] for i in self.session.asset_model.visible_actual_indices_ordered()]
         if not visible_files:
             return
         written, failed, skipped = self._write_edit_sidecars(visible_files)
@@ -10908,7 +10974,9 @@ class AppController(QObject):
         new_geo = geom
         # record_history=False: tail of the Auto press, not a second edit to undo past.
         before = self.state.config
-        self.session.update_config(replace(self.state.config, geometry=new_geo), persist=True, render=False, record_history=False)
+        self.session.update_config(
+            replace(self.state.config, geometry=new_geo), persist=True, render=False, record_history=False, measured=True
+        )
         self._carry_render_identity(before)
         self.config_updated.emit()
 
@@ -10931,6 +10999,7 @@ class AppController(QObject):
             persist=self._may_persist_measured_bounds(),
             render=False,
             record_history=False,
+            measured=True,
         )
         self._carry_render_identity(before)
 
@@ -11009,6 +11078,7 @@ class AppController(QObject):
                 persist=self._may_persist_measured_bounds(),
                 render=False,
                 record_history=False,
+                measured=True,
             )
             self._carry_render_identity(before)
             # render=False: the displayed pixels already reflect these measured bounds and white.
